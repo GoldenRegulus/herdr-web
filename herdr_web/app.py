@@ -7,6 +7,7 @@ import asyncio
 import atexit
 import base64
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import json
@@ -30,7 +31,7 @@ from urllib.parse import urlsplit
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from herdr_web.output_flow import (
     FullOutputWindow,
@@ -337,6 +338,21 @@ class TerminalResize(BaseModel):
 class FocusRequest(BaseModel):
     kind: Literal["workspace", "tab", "agent"]
     target_id: str
+
+
+class PaneTextRequest(BaseModel):
+    pane_id: str
+    # The pane's width as the browser shows it. Herdr reads only columns
+    # inside the pane, and does not report its width.
+    cols: int = Field(ge=1, le=MAX_TERMINAL_DIMENSION)
+
+
+class CreateRequest(BaseModel):
+    kind: Literal["workspace", "tab"]
+    # The space a new tab joins.
+    workspace_id: str | None = None
+    # The pane whose working directory the new tab or space starts in.
+    pane_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -757,7 +773,7 @@ def backend_id(socket_path: Path) -> str:
 def client_socket_is_listening(socket_path: Path) -> bool:
     """Exclude stale socket files left behind by stopped Herdr sessions."""
     stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    stream.settimeout(0.25)
+    stream.settimeout(1.0)
     try:
         stream.connect(str(socket_path))
     except OSError:
@@ -774,24 +790,37 @@ def discover_backends() -> dict[str, Backend]:
     prevents the web app from becoming a general Unix-socket proxy.
     """
     base = config_dir()
-    candidates = [("default", base / "herdr-client.sock")]
+    candidates: list[tuple[str, Path]] = [("default", base / "herdr-client.sock")]
     sessions = base / "sessions"
     if sessions.is_dir():
+        try:
+            entries = sorted(sessions.iterdir())
+        except OSError:
+            entries = []
         candidates.extend(
             (entry.name, entry / "herdr-client.sock")
-            for entry in sorted(sessions.iterdir())
+            for entry in entries
             if entry.is_dir()
         )
 
-    found: dict[str, Backend] = {}
-    for label, socket_path in candidates:
+    # Probe sockets concurrently: each connect has a 1 s timeout, so
+    # sequential probing blocked the event loop for 1 s per stale
+    # socket. Parallel probing bounds this to ~1 s regardless of how
+    # many session directories exist.
+    def _is_live(socket_path: Path) -> bool:
         try:
-            if not socket_path.is_socket() or not client_socket_is_listening(socket_path):
-                continue
+            return socket_path.is_socket() and client_socket_is_listening(socket_path)
         except OSError:
-            continue
-        backend = Backend(backend_id(socket_path), label, socket_path)
-        found[backend.id] = backend
+            return False
+
+    with ThreadPoolExecutor(max_workers=min(32, len(candidates) or 1)) as pool:
+        live = list(pool.map(_is_live, (path for _, path in candidates)))
+
+    found: dict[str, Backend] = {}
+    for (label, socket_path), is_live in zip(candidates, live):
+        if is_live:
+            backend = Backend(backend_id(socket_path), label, socket_path)
+            found[backend.id] = backend
     return found
 
 
@@ -1409,6 +1438,16 @@ async def web_manifest() -> JSONResponse:
 
 @app.get("/healthz")
 async def health() -> dict[str, str]:
+    # Process health alone is not enough for a reverse-proxy check: also
+    # confirm the Herdr server socket accepts a connection, so a dead
+    # Herdr (web process still up) is reported unhealthy.
+    try:
+        if not client_socket_is_listening(config_dir() / "herdr.sock"):
+            raise HTTPException(status_code=503, detail="herdr server socket not listening")
+    except HTTPException:
+        raise
+    except OSError:
+        raise HTTPException(status_code=503, detail="herdr server socket unreachable") from None
     return {"status": "ok"}
 
 
@@ -1459,24 +1498,126 @@ async def focus_backend_target(
         snapshot = await navigation_snapshot(backend, refresh=True)
         collection = "agents" if request.kind == "agent" else f"{request.kind}s"
         id_field = "pane_id" if request.kind == "agent" else f"{request.kind}_id"
-        records = snapshot.get(collection)
-        allowed_ids = (
-            {
-                record.get(id_field)
-                for record in records
-                if isinstance(record, dict) and isinstance(record.get(id_field), str)
-            }
-            if isinstance(records, list)
-            else set()
-        )
-        if request.target_id not in allowed_ids:
+        if request.target_id not in navigation_ids(snapshot, collection, id_field):
             raise HTTPException(status_code=404, detail=f"Herdr {request.kind} was not found")
         await run_herdr_api(backend, request.kind, "focus", request.target_id)
-        navigation_snapshot_cache.pop(backend.id, None)
         return await navigation_snapshot(backend, refresh=True)
     except HTTPException:
         raise
     except (OSError, RuntimeError) as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+def navigation_ids(snapshot: dict[str, object], collection: str, field: str) -> set[str]:
+    records = snapshot.get(collection)
+    if not isinstance(records, list):
+        return set()
+    return {
+        record[field]
+        for record in records
+        if isinstance(record, dict) and isinstance(record.get(field), str)
+    }
+
+
+async def pane_working_directory(backend: Backend, pane_id: str) -> str | None:
+    """The directory a pane's program is in, or None when Herdr cannot say."""
+    try:
+        document = await run_herdr_api(backend, "pane", "get", pane_id)
+    except (OSError, RuntimeError):
+        return None
+    result = document.get("result")
+    pane = result.get("pane") if isinstance(result, dict) else None
+    if not isinstance(pane, dict):
+        return None
+    for field in ("foreground_cwd", "cwd"):
+        value = pane.get(field)
+        if isinstance(value, str) and value.startswith("/"):
+            return value
+    return None
+
+
+@app.post("/api/backends/{backend_id}/create")
+async def create_backend_target(
+    backend_id: str, request: CreateRequest
+) -> dict[str, object]:
+    """Create a tab or a space without moving Herdr's focus; the browser then
+    selects the new tab, which focuses it like any other selection."""
+    backend = discover_backends().get(backend_id)
+    if backend is None:
+        raise HTTPException(status_code=404, detail="Herdr backend is no longer available")
+    try:
+        snapshot = await navigation_snapshot(backend, refresh=True)
+        arguments = [request.kind, "create", "--no-focus"]
+        if request.kind == "tab":
+            if request.workspace_id not in navigation_ids(snapshot, "workspaces", "workspace_id"):
+                raise HTTPException(status_code=404, detail="Herdr workspace was not found")
+            arguments += ["--workspace", request.workspace_id]
+        if request.pane_id is not None:
+            if request.pane_id not in navigation_ids(snapshot, "panes", "pane_id"):
+                raise HTTPException(status_code=404, detail="Herdr pane was not found")
+            directory = await pane_working_directory(backend, request.pane_id)
+            if directory is not None:
+                arguments += ["--cwd", directory]
+        document = await run_herdr_api(backend, *arguments)
+        result = document.get("result")
+        tab = result.get("tab") if isinstance(result, dict) else None
+        if not isinstance(tab, dict) or not all(
+            isinstance(tab.get(field), str) for field in ("tab_id", "workspace_id")
+        ):
+            raise RuntimeError("Herdr did not report the new tab")
+        return {
+            "created": {"workspace_id": tab["workspace_id"], "tab_id": tab["tab_id"]},
+            "navigation": await navigation_snapshot(backend, refresh=True),
+        }
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError) as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+
+
+def _integer(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+@app.post("/api/backends/{backend_id}/pane-text")
+async def read_pane_text(backend_id: str, request: PaneTextRequest) -> dict[str, object]:
+    """The pane's visible rows as Herdr copies them: rows the terminal wrapped
+    join, and only real line breaks separate lines."""
+    backend = discover_backends().get(backend_id)
+    if backend is None:
+        raise HTTPException(status_code=404, detail="Herdr backend is no longer available")
+    try:
+        snapshot = await navigation_snapshot(backend)
+        if request.pane_id not in navigation_ids(snapshot, "panes", "pane_id"):
+            raise HTTPException(status_code=404, detail="Herdr pane was not found")
+        info = await run_herdr_socket_api(backend, "pane.get", {"pane_id": request.pane_id})
+        result = info.get("result")
+        pane = result.get("pane") if isinstance(result, dict) else None
+        scroll = pane.get("scroll") if isinstance(pane, dict) else None
+        rows = _integer(scroll.get("viewport_rows")) if isinstance(scroll, dict) else None
+        newest = _integer(scroll.get("max_offset_from_bottom")) if isinstance(scroll, dict) else None
+        offset = _integer(scroll.get("offset_from_bottom")) if isinstance(scroll, dict) else None
+        if rows is None or newest is None or offset is None or rows < 1:
+            raise RuntimeError("Herdr did not report the pane's viewport")
+        # Herdr counts rows from the oldest line it keeps.
+        top = max(0, newest - offset)
+        document = await run_herdr_socket_api(
+            backend,
+            "pane.selection.read",
+            {
+                "pane_id": request.pane_id,
+                "anchor": {"row": top, "col": 0},
+                "cursor": {"row": top + rows - 1, "col": request.cols - 1},
+            },
+        )
+        result = document.get("result")
+        text = result.get("text") if isinstance(result, dict) else None
+        if not isinstance(text, str):
+            raise RuntimeError("Herdr did not return the pane's text")
+        return {"text": text, "rows": rows}
+    except HTTPException:
+        raise
+    except (OSError, RuntimeError, ValueError) as error:
         raise HTTPException(status_code=503, detail=str(error)) from error
 
 
@@ -1600,6 +1741,8 @@ async def resize_session(session_id: str, request: TerminalResize) -> dict[str, 
 
 @app.delete("/api/sessions/{session_id}")
 async def delete_session(session_id: str) -> dict[str, bool]:
+    if session_id not in sessions:
+        raise HTTPException(status_code=404, detail="terminal session not found")
     await close_session(session_id)
     return {"ok": True}
 
@@ -1780,6 +1923,7 @@ async def run_panes_websocket(
         received_frame = False
         pending_record: AnsiFrame | TerminalClosed | None = None
         backlog_started_at: float | None = None
+        control_conflict_retries = 0
         while True:
             try:
                 if window.paused:
@@ -1833,6 +1977,27 @@ async def run_panes_websocket(
                 if conflict:
                     await client.close()
                     all_clients.discard(client)
+                    # Retry control with exponential backoff: a rapid
+                    # refresh can race the old connection's release.
+                    # 4 attempts over ~0.75 s, then fall back to observe.
+                    if control_conflict_retries < 4:
+                        await asyncio.sleep(0.05 * (2 ** control_conflict_retries))
+                        control_conflict_retries += 1
+                        try:
+                            client = await start_pane_stream(backend, request, control=True)
+                        except (OSError, RuntimeError) as error:
+                            await queue_control(
+                                {
+                                    "type": "pane-closed",
+                                    "stream_id": stream_id,
+                                    "reason": str(error),
+                                }
+                            )
+                            return
+                        clients[stream_id] = client
+                        all_clients.add(client)
+                        received_frame = False
+                        continue
                     try:
                         client = await start_pane_stream(backend, request, control=False)
                     except (OSError, RuntimeError) as error:
@@ -1862,6 +2027,7 @@ async def run_panes_websocket(
                 return
 
             received_frame = True
+            control_conflict_retries = 0
             if modes[stream_id] == "control":
                 writable_streams.add(stream_id)
             item = PaneOutputFrame(stream_id, record, asyncio.Event())
