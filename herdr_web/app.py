@@ -7,6 +7,7 @@ import asyncio
 import atexit
 import base64
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 import errno
 import fcntl
 import json
@@ -772,7 +773,7 @@ def backend_id(socket_path: Path) -> str:
 def client_socket_is_listening(socket_path: Path) -> bool:
     """Exclude stale socket files left behind by stopped Herdr sessions."""
     stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    stream.settimeout(0.25)
+    stream.settimeout(1.0)
     try:
         stream.connect(str(socket_path))
     except OSError:
@@ -789,24 +790,37 @@ def discover_backends() -> dict[str, Backend]:
     prevents the web app from becoming a general Unix-socket proxy.
     """
     base = config_dir()
-    candidates = [("default", base / "herdr-client.sock")]
+    candidates: list[tuple[str, Path]] = [("default", base / "herdr-client.sock")]
     sessions = base / "sessions"
     if sessions.is_dir():
+        try:
+            entries = sorted(sessions.iterdir())
+        except OSError:
+            entries = []
         candidates.extend(
             (entry.name, entry / "herdr-client.sock")
-            for entry in sorted(sessions.iterdir())
+            for entry in entries
             if entry.is_dir()
         )
 
-    found: dict[str, Backend] = {}
-    for label, socket_path in candidates:
+    # Probe sockets concurrently: each connect has a 1 s timeout, so
+    # sequential probing blocked the event loop for 1 s per stale
+    # socket. Parallel probing bounds this to ~1 s regardless of how
+    # many session directories exist.
+    def _is_live(socket_path: Path) -> bool:
         try:
-            if not socket_path.is_socket() or not client_socket_is_listening(socket_path):
-                continue
+            return socket_path.is_socket() and client_socket_is_listening(socket_path)
         except OSError:
-            continue
-        backend = Backend(backend_id(socket_path), label, socket_path)
-        found[backend.id] = backend
+            return False
+
+    with ThreadPoolExecutor(max_workers=min(32, len(candidates) or 1)) as pool:
+        live = list(pool.map(_is_live, (path for _, path in candidates)))
+
+    found: dict[str, Backend] = {}
+    for (label, socket_path), is_live in zip(candidates, live):
+        if is_live:
+            backend = Backend(backend_id(socket_path), label, socket_path)
+            found[backend.id] = backend
     return found
 
 
@@ -1424,6 +1438,16 @@ async def web_manifest() -> JSONResponse:
 
 @app.get("/healthz")
 async def health() -> dict[str, str]:
+    # Process health alone is not enough for a reverse-proxy check: also
+    # confirm the Herdr server socket accepts a connection, so a dead
+    # Herdr (web process still up) is reported unhealthy.
+    try:
+        if not client_socket_is_listening(config_dir() / "herdr.sock"):
+            raise HTTPException(status_code=503, detail="herdr server socket not listening")
+    except HTTPException:
+        raise
+    except OSError:
+        raise HTTPException(status_code=503, detail="herdr server socket unreachable") from None
     return {"status": "ok"}
 
 
@@ -1717,6 +1741,8 @@ async def resize_session(session_id: str, request: TerminalResize) -> dict[str, 
 
 @app.delete("/api/sessions/{session_id}")
 async def delete_session(session_id: str) -> dict[str, bool]:
+    if session_id not in sessions:
+        raise HTTPException(status_code=404, detail="terminal session not found")
     await close_session(session_id)
     return {"ok": True}
 
@@ -1897,6 +1923,7 @@ async def run_panes_websocket(
         received_frame = False
         pending_record: AnsiFrame | TerminalClosed | None = None
         backlog_started_at: float | None = None
+        control_conflict_retries = 0
         while True:
             try:
                 if window.paused:
@@ -1950,6 +1977,27 @@ async def run_panes_websocket(
                 if conflict:
                     await client.close()
                     all_clients.discard(client)
+                    # Retry control with exponential backoff: a rapid
+                    # refresh can race the old connection's release.
+                    # 4 attempts over ~0.75 s, then fall back to observe.
+                    if control_conflict_retries < 4:
+                        await asyncio.sleep(0.05 * (2 ** control_conflict_retries))
+                        control_conflict_retries += 1
+                        try:
+                            client = await start_pane_stream(backend, request, control=True)
+                        except (OSError, RuntimeError) as error:
+                            await queue_control(
+                                {
+                                    "type": "pane-closed",
+                                    "stream_id": stream_id,
+                                    "reason": str(error),
+                                }
+                            )
+                            return
+                        clients[stream_id] = client
+                        all_clients.add(client)
+                        received_frame = False
+                        continue
                     try:
                         client = await start_pane_stream(backend, request, control=False)
                     except (OSError, RuntimeError) as error:
@@ -1979,6 +2027,7 @@ async def run_panes_websocket(
                 return
 
             received_frame = True
+            control_conflict_retries = 0
             if modes[stream_id] == "control":
                 writable_streams.add(stream_id)
             item = PaneOutputFrame(stream_id, record, asyncio.Event())
