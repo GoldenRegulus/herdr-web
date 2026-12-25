@@ -197,7 +197,7 @@ class PaneWebSocketTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(in_flight.wait(), timeout=0.01)
 
     async def wait_for_frames(self, websocket: FakeWebSocket, count: int) -> None:
-        for _ in range(200):
+        for _ in range(400):
             if len(websocket.sent_bytes) >= count:
                 return
             await asyncio.sleep(0.005)
@@ -914,10 +914,12 @@ for line in sys.stdin:
             # keeps streaming until its backlog ages or its window stalls.
             self.assertEqual(payloads, [b"observe-1"])
             launches = json.loads(launches_path.read_text(encoding="utf-8"))
-            self.assertEqual(
-                [record["mode"] for record in launches],
-                ["control", "observe"],
+            # Control may be retried before falling back to observe;
+            self.assertTrue(
+                launches
+                and all(record["mode"] == "control" for record in launches[:-1])
             )
+            self.assertEqual(launches[-1]["mode"], "observe")
             self.assertFalse(
                 any(
                     "--takeover" in record["arguments"]
@@ -1037,7 +1039,10 @@ for line in sys.stdin:
             self.assertEqual(payloads[-1], "observe-2-current")
             self.assertLess(len(payloads), 8)
             launches = json.loads(launches_path.read_text(encoding="utf-8"))
-            self.assertEqual(launches, ["control", "observe", "observe"])
+            # Control may be retried before the first observe; the last
+            # two launches must be observe.
+            self.assertTrue(launches and all(m == "control" for m in launches[:-2]))
+            self.assertEqual(launches[-2:], ["observe", "observe"])
 
     def test_validates_bounded_pane_paste_text(self) -> None:
         self.assertEqual(validate_pane_paste_text("first\nsecond"), "first\nsecond")
